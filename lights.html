@@ -513,6 +513,26 @@
       if (card) writeDesired(card.dataset.id, { on: e.target.checked });
     });
     wirePresetsAndCustom(gridEl, 'light', writeDesired);
+        gridEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-role="rename"]');
+      if (!btn) return;
+      const id = btn.closest('.light-card[data-id]').dataset.id;
+      const current = lightsData[id]?.meta?.name || '';
+      const name = prompt('New name for this bulb (up to 32 characters)', current)?.trim();
+      if (!name || name === current) return;
+      if (name.length > 32) {
+        errorMsg.textContent = 'That name is too long — use 32 characters or fewer.';
+        return;
+      }
+      errorMsg.textContent = '';
+      set(ref(rtdb, `lights/${id}/rename`), {
+        name,
+        requestedBy: auth?.currentUser?.email || 'unknown',
+        requestedAt: serverTimestamp()
+      }).catch(() => {
+        errorMsg.textContent = 'Could not send that rename — check your connection and try again.';
+      });
+    });
 
     // writeDesired wraps the shared writeLightDesired helper (from
     // app-shared.js) purely to surface a page-local error message on
@@ -567,6 +587,10 @@
             </div>
             ${presetsAndCustomHtml('light', id, name, state)}
             <div class="light-status ${statusIsError ? 'error' : ''}">${escapeHtml(statusLine)}</div>
+                        <div class="group-edit-row">
+              <button type="button" class="assign-lights-btn" data-role="rename">Rename</button>
+            </div>
+            ${light.rename ? `<div class="light-status ${light.rename.error ? 'error' : ''}">${escapeHtml(light.rename.error || `Renaming to "${light.rename.name}"…`)}</div>` : ''}
           </div>
         `;
       }).join('');
