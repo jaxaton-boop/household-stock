@@ -51,7 +51,8 @@
   }
   .health-device-dot.online { background: var(--accent-bright); }
   .health-device-dot.offline { background: var(--danger-bright); }
-  .health-device-name { overflow-wrap: anywhere; }
+  .health-device-name { overflow-wrap: anywhere; color: var(--paper); text-decoration: none; }
+  a.health-device-name:hover { text-decoration: underline; }
   .health-device-meta {
     font-family: 'IBM Plex Mono', monospace;
     font-size: 11px;
@@ -59,6 +60,44 @@
     white-space: nowrap;
   }
   .health-devices-empty { font-size: 12.5px; color: var(--paper-dim); margin-top: 10px; }
+
+  /* Zigbee pairing ("Add device") on the central hub's card (2026-12-08) */
+  .health-pairing {
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .health-pair-btn {
+    align-self: flex-start;
+    font-family: 'Space Grotesk', sans-serif;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 7px 14px;
+    border-radius: 7px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: #16210f;
+    cursor: pointer;
+  }
+  .health-pair-btn:hover { background: var(--accent-bright); border-color: var(--accent-bright); }
+  .health-pair-btn:disabled { opacity: 0.5; cursor: default; }
+  .health-pair-btn.stop { background: transparent; color: var(--paper); border-color: var(--border); }
+  .health-pair-btn.stop:hover { border-color: var(--paper-dim); }
+  .health-pair-status {
+    font-size: 12.5px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    background: var(--surface-raised);
+    color: var(--paper);
+  }
+  .health-pair-status.active { background: var(--accent-soft); }
+  .health-pair-status.ok { background: var(--accent-soft); color: var(--accent-bright); }
+  .health-pair-status.error { background: rgba(192, 96, 74, 0.14); color: var(--danger-bright); }
+  .health-pair-status a { color: inherit; }
+  .health-pair-countdown { font-family: 'IBM Plex Mono', monospace; }
 </style>
 </head>
 <body>
@@ -112,10 +151,10 @@
 
   <script type="module">
     import {
-      rtdb, initAuthGate, escapeHtml, evaluateHealthStatus, HEALTH_THRESHOLDS, HEALTH_STALE_AFTER_MS
+      rtdb, state, initAuthGate, escapeHtml, evaluateHealthStatus, HEALTH_THRESHOLDS, HEALTH_STALE_AFTER_MS
     } from "./app-shared.js";
     import {
-      ref, onValue
+      ref, onValue, set, serverTimestamp
     } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
 
     const statusDot = document.getElementById('statusDot');
@@ -209,15 +248,91 @@
         </dl>`;
     }
 
+    function hasZigbee(entry) {
+      return entry.zigbee !== undefined || (entry.reported || {}).zigbeeDeviceCount !== undefined;
+    }
+
+    // ============================================================
+    // Pairing ("Add device") — central hub card only (2026-12-08).
+    //
+    // The button writes one command to /zigbee/control/permitJoin. The
+    // hub's bridge (mqtt_firebase_bridge.py) picks it up, puts the Zigbee
+    // network into pairing mode in Zigbee2MQTT, and reports progress back
+    // to /system/{hub}/zigbee/pairing = { active, endsAt, event }, which
+    // arrives here with the rest of /system — no extra listener needed.
+    // ============================================================
+    const PAIR_SECONDS = 120;            // how long the network listens for new devices
+    const PAIR_NO_REPLY_MS = 20000;      // say so if the hub doesn't react within this
+    const PAIR_EVENT_SHOW_MS = 15 * 60 * 1000;
+    let pairRequest = null;              // { at, seconds } — sent from this page, not yet confirmed
+    let pairError = '';
+
+    function pairingHtml(entry) {
+      const p = (entry.zigbee && entry.zigbee.pairing) || {};
+      const now = Date.now();
+      const active = p.active === true && (!isNum(p.endsAt) || p.endsAt > now);
+      const event = (p.event && isNum(p.event.at) && now - p.event.at < PAIR_EVENT_SHOW_MS) ? p.event : null;
+
+      // The hub has answered a request sent from this page (clocks may differ a little).
+      if (pairRequest) {
+        const answered = (pairRequest.seconds > 0 && active)
+          || (pairRequest.seconds === 0 && !active)
+          || (event && event.at > pairRequest.at - 5000);
+        if (answered) pairRequest = null;
+      }
+
+      const lines = [];
+      if (active) {
+        const left = isNum(p.endsAt)
+          ? ` — <span class="health-pair-countdown" data-pair-ends="${p.endsAt}">${Math.max(0, Math.round((p.endsAt - now) / 1000))}s</span> left`
+          : '';
+        lines.push(`<div class="health-pair-status active">Pairing mode is on${left}. Put the new device into its pairing mode now (for most plugs: hold the button until the light flashes quickly).</div>`);
+      } else if (pairRequest && now - pairRequest.at < PAIR_NO_REPLY_MS) {
+        lines.push(`<div class="health-pair-status">${pairRequest.seconds ? 'Asking the hub to start pairing…' : 'Asking the hub to stop pairing…'}</div>`);
+      } else if (pairRequest) {
+        lines.push(`<div class="health-pair-status error">The hub didn't respond. Check the bridge service is running on the hub (central-hub-bridge).</div>`);
+      }
+      if (event) {
+        const kind = ['ok', 'error'].includes(event.kind) ? event.kind : '';
+        let text = escapeHtml(String(event.text || ''));
+        if (kind === 'ok') text = text.replace('the Devices page', '<a href="devices.html">the Devices page</a>');
+        lines.push(`<div class="health-pair-status ${kind}">${text} <span class="health-device-meta">${formatAgo(event.at)}</span></div>`);
+      }
+      if (pairError) lines.push(`<div class="health-pair-status error">${escapeHtml(pairError)}</div>`);
+
+      const waiting = pairRequest && now - pairRequest.at < PAIR_NO_REPLY_MS;
+      const button = active
+        ? `<button type="button" class="health-pair-btn stop" data-pair="0" ${waiting ? 'disabled' : ''}>Stop pairing</button>`
+        : `<button type="button" class="health-pair-btn" data-pair="${PAIR_SECONDS}" ${waiting ? 'disabled' : ''}>+ Add device</button>`;
+
+      return `<div class="health-pairing">${button}${lines.join('')}</div>`;
+    }
+
+    async function requestPairing(seconds) {
+      pairError = '';
+      pairRequest = { at: Date.now(), seconds };
+      renderAll();
+      try {
+        await set(ref(rtdb, 'zigbee/control/permitJoin'), {
+          seconds,
+          requestedAt: serverTimestamp(),
+          requestedBy: state.userEmail || 'unknown'
+        });
+      } catch (err) {
+        pairRequest = null;
+        pairError = err.code === 'PERMISSION_DENIED'
+          ? "Not allowed — the database rules need the new 'zigbee' section (see the setup guide)."
+          : "Couldn't send the request — check your connection and try again.";
+        renderAll();
+      }
+    }
+
     // Connected Zigbee devices (central hub only, or any device that sends
     // /system/{id}/zigbee/devices/{ieee} = {name, online, lqi, lastSeen}).
-    // Each entry carries data-ieee so it can later link to that device's
-    // control/info page.
+    // Each name links to that device's card on the Devices page.
     function connectedDevicesHtml(deviceId, entry) {
-      const reported = entry.reported || {};
+      if (!hasZigbee(entry)) return '';
       const devices = (entry.zigbee && entry.zigbee.devices) || {};
-      const hasZigbee = entry.zigbee !== undefined || reported.zigbeeDeviceCount !== undefined;
-      if (!hasZigbee) return '';
 
       const list = Object.entries(devices)
         .filter(([, d]) => d && typeof d === 'object')
@@ -228,9 +343,9 @@
       let body = '';
       if (open) {
         body = list.length === 0
-          ? `<div class="health-devices-empty">No Zigbee devices paired yet.</div>`
+          ? `<div class="health-devices-empty">No Zigbee devices paired yet — use "Add device" above.</div>`
           : `<ul class="health-devices">${list.map(d => {
-              const state = d.online === true ? 'online' : d.online === false ? 'offline' : '';
+              const dotClass = d.online === true ? 'online' : d.online === false ? 'offline' : '';
               const stateText = d.online === true ? 'Online' : d.online === false ? 'Offline' : 'Unknown';
               const meta = [
                 stateText,
@@ -239,8 +354,8 @@
               ].filter(Boolean).join(' · ');
               return `
                 <li class="health-device" data-ieee="${escapeHtml(d.ieee)}">
-                  <span class="health-device-dot ${state}" title="${stateText}"></span>
-                  <span class="health-device-name">${escapeHtml(String(d.name || d.ieee))}</span>
+                  <span class="health-device-dot ${dotClass}" title="${stateText}"></span>
+                  <a class="health-device-name" href="devices.html#${encodeURIComponent(d.ieee)}">${escapeHtml(String(d.name || d.ieee))}</a>
                   <span class="health-device-meta">${escapeHtml(meta)}</span>
                 </li>`;
             }).join('')}</ul>`;
@@ -281,6 +396,7 @@
           ${showReason ? `<div class="health-alert ${status}">${escapeHtml(String(reported.alertReason))}</div>` : ''}
           ${metricsHtml ? `<div class="health-metrics">${metricsHtml}</div>` : ''}
           ${infoRowsHtml(reported.info)}
+          ${hasZigbee(entry) ? pairingHtml(entry) : ''}
           ${connectedDevicesHtml(deviceId, entry)}
           <div class="health-footer ${lastSeenStale ? 'stale' : ''}">
             Last reported: ${formatAgo(reported.lastSeen)}${uptimeText}
@@ -298,14 +414,34 @@
       gridEl.innerHTML = ids.map(id => renderDeviceCard(id, latestData[id])).join('');
     }
 
-    // One click handler for every card's "Connected devices" button.
+    // One click handler for every card's buttons.
     gridEl.addEventListener('click', (e) => {
+      const pairBtn = e.target.closest('.health-pair-btn');
+      if (pairBtn) {
+        if (!pairBtn.disabled) requestPairing(Number(pairBtn.dataset.pair));
+        return;
+      }
       const btn = e.target.closest('.health-devices-btn');
       if (!btn) return;
       const id = btn.dataset.devicesFor;
       if (openDeviceLists.has(id)) openDeviceLists.delete(id); else openDeviceLists.add(id);
       renderAll();
     });
+
+    // Pairing countdown: ticks the seconds in place every second; redraws
+    // when it runs out. No Firebase reads.
+    setInterval(() => {
+      const els = gridEl.querySelectorAll('[data-pair-ends]');
+      let expired = false;
+      els.forEach(el => {
+        const left = Math.round((Number(el.dataset.pairEnds) - Date.now()) / 1000);
+        if (left <= 0) expired = true;
+        el.textContent = `${Math.max(0, left)}s`;
+      });
+      const noReply = pairRequest && !pairRequest.noReplyShown && Date.now() - pairRequest.at >= PAIR_NO_REPLY_MS;
+      if (noReply) pairRequest.noReplyShown = true;
+      if (expired || noReply) renderAll();
+    }, 1000);
 
     function startHealthListener() {
       if (!rtdb) return;
