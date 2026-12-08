@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Devices — Household Stock</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+<style>
+  /* Page-only styles (2026-12-08). Cards reuse .light-card / .switch from styles.css. */
+  .device-card.offline::before { background: var(--paper-dim); }
+  .device-card.offline .light-name { color: var(--paper-dim); }
+  .device-card.flash { outline: 2px solid var(--accent-bright); outline-offset: 2px; }
+
+  .dev-title { min-width: 0; }
+  .dev-sub {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 11px;
+    color: var(--paper-dim);
+    margin-top: 3px;
+  }
+  .dev-sub.error { color: var(--danger-bright); }
+
+  .dev-controls { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+  .dev-expand {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--paper-dim);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+  .dev-expand:hover { color: var(--paper); border-color: var(--paper-dim); }
+  .dev-expand:focus-visible { outline: 2px solid var(--accent-bright); outline-offset: 1px; }
+  .dev-expand svg { transition: transform 0.15s ease; }
+  .dev-expand[aria-expanded="true"] svg { transform: rotate(180deg); }
+
+  .switch input:disabled + .slider-track { opacity: 0.4; cursor: not-allowed; }
+  .switch input:focus-visible + .slider-track { outline: 2px solid var(--accent-bright); outline-offset: 2px; }
+
+  .dev-panel {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+  .dev-section-label {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--accent-bright);
+    margin: 14px 0 8px;
+  }
+  .dev-section-label:first-child { margin-top: 0; }
+  .dev-info {
+    margin: 0;
+    display: grid;
+    grid-template-columns: 130px 1fr;
+    gap: 6px 10px;
+  }
+  .dev-info dt {
+    font-size: 12.5px;
+    color: var(--paper-dim);
+  }
+  .dev-info dd {
+    margin: 0;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 12.5px;
+    color: var(--paper);
+    overflow-wrap: anywhere;
+  }
+  .dev-note { font-size: 12px; color: var(--paper-dim); margin-top: 8px; }
+</style>
+</head>
+<body>
+
+  <!-- Sign-in screen -->
+  <div class="auth-card" id="authCard">
+    <div class="eyebrow" style="text-align:left;margin-bottom:14px;">Household · Live list</div>
+    <h2 id="authTitle">Sign in to view the list</h2>
+    <p id="authSub">Enter the email and password you were given. Only invited household accounts can access this list.</p>
+    <input id="authEmail" type="email" placeholder="you@example.com" autocomplete="username">
+    <input id="authPassword" type="password" placeholder="Password" autocomplete="current-password">
+    <button id="authBtn" type="button">Sign in</button>
+    <div class="error-msg" id="authError"></div>
+    <div class="auth-note"><a href="#" id="forgotPasswordLink" style="color:var(--paper-dim);">Forgot your password?</a></div>
+  </div>
+
+  <!-- Main app shell (shown once signed in) -->
+  <div class="app-shell hidden" id="appWrap">
+    <button class="menu-btn" id="menuBtn" aria-label="Open menu">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+    </button>
+    <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+    <nav class="sidebar" id="sidebar">
+      <div class="sidebar-brand">Household</div>
+      <div id="sidebarNav"></div>
+    </nav>
+
+    <div class="page-content">
+      <div class="wrap">
+        <header>
+          <div>
+            <div class="eyebrow">Household · Live list</div>
+            <h1>Devices</h1>
+            <p class="sub" id="signedInAs"></p>
+          </div>
+          <button class="signout-btn" id="signOutBtn" type="button">Sign out</button>
+        </header>
+
+        <div class="status"><span class="dot" id="statusDot"></span><span id="statusText">Connecting…</span></div>
+
+        <div class="lights-grid" id="devicesGrid">Loading…</div>
+        <div class="error-msg" id="errorMsg"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { rtdb, state, escapeHtml, initAuthGate } from "./app-shared.js";
+    import {
+      ref, onValue, set, serverTimestamp
+    } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+
+    // ============================================================
+    // Devices page (2026-12-08; "Updated … ago" line added 2026-12-08b)
+    //
+    // Zigbee devices paired to the central hub. The hub's bridge
+    // (mqtt_firebase_bridge.py) keeps, for each device:
+    //   /zigbee/devices/{ieee}/meta     — name, model, which value is the
+    //                                     on/off switch (meta.toggle) and
+    //                                     which readings it has (meta.fields)
+    //   /zigbee/devices/{ieee}/reported — latest values (readings at most
+    //                                     every 30 s; on/off straight away)
+    // The switch writes a one-shot command to
+    //   /zigbee/control/desired/{ieee} = { on, requestedAt, requestedBy }
+    // and the card follows what the device reports back.
+    //
+    // Cards are generic: any new Zigbee device shows up with its own
+    // readings — no page changes needed.
+    // ============================================================
+
+    const statusDot = document.getElementById('statusDot');
+    const statusText = document.getElementById('statusText');
+    const gridEl = document.getElementById('devicesGrid');
+    const errorMsg = document.getElementById('errorMsg');
+
+    const SWITCH_TIMEOUT_MS = 10000;   // how long to wait for a device to confirm on/off
+
+    let devicesData = {};
+    const expanded = new Set();        // ieee addresses with details open
+    const pending = new Map();         // ieee -> { on, at } — switched here, not yet confirmed
+    const cardErrors = new Map();      // ieee -> message shown under the name
+    let firstRender = true;
+
+    const isNum = (v) => typeof v === 'number' && isFinite(v);
+    const asList = (v) => Array.isArray(v) ? v : (v && typeof v === 'object' ? Object.values(v) : []);
+
+    function formatAgo(ms) {
+      if (!isNum(ms)) return '—';
+      const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+      if (s < 60) return `${s}s ago`;
+      if (s < 3600) return `${Math.round(s / 60)}m ago`;
+      if (s < 172800) return `${Math.round(s / 3600)}h ago`;
+      return `${Math.round(s / 86400)}d ago`;
+    }
+
+    function formatValue(v, unit) {
+      if (v === undefined || v === null) return '—';
+      if (typeof v === 'boolean') return v ? 'On' : 'Off';
+      if (typeof v === 'number') {
+        let text = Number.isInteger(v) ? String(v)
+          : (Math.abs(v) >= 100 ? v.toFixed(1) : Math.abs(v) >= 1 ? v.toFixed(2) : v.toFixed(3)).replace(/\.?0+$/, '');
+        return unit ? `${text} ${unit}` : text;
+      }
+      const s = String(v).replace(/_/g, ' ');
+      return s.charAt(0).toUpperCase() + s.slice(1);
+    }
+
+    // ------------------------------------------------------------
+    // One card
+    // ------------------------------------------------------------
+    function deviceCardHtml(ieee, device) {
+      const meta = device.meta || {};
+      const reported = device.reported || {};
+      const name = String(meta.name || ieee);
+      const toggle = meta.toggle && typeof meta.toggle === 'object' ? meta.toggle : null;
+      const offline = reported.online === false;
+      const setUp = meta.interview === undefined || meta.interview === 'SUCCESSFUL';
+
+      // Switch position: what the device reports, or what was just asked for.
+      let on = toggle ? reported[toggle.property] === toggle.on : false;
+      const p = pending.get(ieee);
+      if (p && toggle) {
+        if (on === p.on) pending.delete(ieee);
+        else on = p.on;
+      }
+
+      // "Updated 2m ago": when the hub last heard from the device. Mains devices
+      // can take up to 10 min to be marked Offline, so this shows freshness sooner.
+      // (The bridge refreshes it at least every 5 min while the device is talking.)
+      const ago = isNum(reported.lastSeen) ? `updated ${formatAgo(reported.lastSeen)}` : 'no update yet';
+      let sub = '', subError = false;
+      if (cardErrors.has(ieee)) { sub = cardErrors.get(ieee); subError = true; }
+      else if (!setUp) sub = meta.interview === 'FAILED' ? 'Setup failed — reset it and pair again' : 'Setting up…';
+      else if (meta.supported === false) { sub = "Not recognised yet — needs a Zigbee2MQTT converter"; subError = true; }
+      else if (offline) sub = isNum(reported.lastSeen) ? `Offline · last updated ${formatAgo(reported.lastSeen)}` : 'Offline';
+      else if (pending.has(ieee)) sub = 'Switching…';
+      else sub = ago.charAt(0).toUpperCase() + ago.slice(1);
+
+      const disabled = !toggle || offline || !setUp;
+      const disabledWhy = !toggle ? 'This device has no on/off switch'
+        : offline ? 'Device is offline' : !setUp ? 'Still being set up' : '';
+      const safeName = escapeHtml(name);
+      const open = expanded.has(ieee);
+
+      return `
+        <div class="light-card device-card ${offline ? 'offline' : ''}" data-ieee="${escapeHtml(ieee)}" id="dev-${escapeHtml(ieee)}">
+          <div class="light-card-top">
+            <div class="dev-title">
+              <div class="light-name">${safeName}</div>
+              ${sub ? `<div class="dev-sub ${subError ? 'error' : ''}">${escapeHtml(sub)}</div>` : ''}
+            </div>
+            <div class="dev-controls">
+              <button type="button" class="dev-expand" data-role="expand" aria-expanded="${open}"
+                aria-label="${open ? 'Hide' : 'Show'} details for ${safeName}" title="${open ? 'Hide' : 'Show'} details">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+              ${toggle ? `
+              <label class="switch" title="${escapeHtml(disabledWhy)}">
+                <input type="checkbox" class="dev-toggle" data-role="toggle" ${on ? 'checked' : ''} ${disabled ? 'disabled' : ''}
+                  aria-label="Turn ${safeName} on or off">
+                <span class="slider-track"></span>
+              </label>` : ''}
+            </div>
+          </div>
+          ${open ? detailsHtml(ieee, meta, reported) : ''}
+        </div>`;
+    }
+
+    function rowsHtml(rows) {
+      return `<dl class="dev-info">${rows.map(([label, value]) =>
+        `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd>`).join('')}</dl>`;
+    }
+
+    function detailsHtml(ieee, meta, reported) {
+      const fields = asList(meta.fields).filter(f => f && typeof f.property === 'string');
+      const valueOf = (f) => formatValue(reported[f.property], f.unit);
+      const readings = fields.filter(f => f.category !== 'diagnostic' && f.category !== 'config');
+      const diagnostic = fields.filter(f => f.category === 'diagnostic');
+      const settings = fields.filter(f => f.category === 'config');
+
+      let html = '';
+      if (readings.length) {
+        html += `<div class="dev-section-label">Readings</div>${rowsHtml(readings.map(f => [String(f.label || f.property), valueOf(f)]))}`;
+      }
+
+      const status = reported.online === true ? 'Online' : reported.online === false ? 'Offline' : 'Unknown';
+      const roles = { Router: 'Router (strengthens the network)', EndDevice: 'End device' };
+      const deviceRows = [
+        ['Status', status],
+        ['Signal', isNum(reported.linkquality) ? `LQI ${reported.linkquality} of 255` : '—'],
+        ['Last update', formatAgo(reported.lastSeen)],
+        ...diagnostic.map(f => [String(f.label || f.property), valueOf(f)]),
+        ['Model', [meta.vendor, meta.model].filter(Boolean).join(' ') || '—'],
+      ];
+      if (meta.description) deviceRows.push(['Type', String(meta.description)]);
+      if (meta.zigbeeType) deviceRows.push(['Zigbee role', roles[meta.zigbeeType] || String(meta.zigbeeType)]);
+      if (meta.powerSource) deviceRows.push(['Power', String(meta.powerSource)]);
+      deviceRows.push(['Address', ieee]);
+      html += `<div class="dev-section-label">Device</div>${rowsHtml(deviceRows)}`;
+
+      if (settings.length) {
+        html += `<div class="dev-section-label">Settings</div>${rowsHtml(settings.map(f => [String(f.label || f.property), valueOf(f)]))}
+          <div class="dev-note">Settings are shown here for reference; change them in Zigbee2MQTT for now.</div>`;
+      }
+      if (!readings.length && meta.toggle) {
+        html += `<div class="dev-note">This device doesn't send any readings beyond on/off.</div>`;
+      }
+      return `<div class="dev-panel">${html}</div>`;
+    }
+
+    // ------------------------------------------------------------
+    // Whole list
+    // ------------------------------------------------------------
+    function render() {
+      const ids = Object.keys(devicesData).filter(id => devicesData[id] && devicesData[id].meta);
+      if (ids.length === 0) {
+        gridEl.innerHTML = `<div class="empty">No Zigbee devices yet. To add one, open <a href="health.html" style="color:inherit;">Device Health</a> and press <strong>+ Add device</strong> on the Central Hub card.</div>`;
+        return;
+      }
+      ids.sort((a, b) => String(devicesData[a].meta.name || a).localeCompare(String(devicesData[b].meta.name || b)));
+
+      // Keep keyboard focus on the same control across the rebuild.
+      const active = document.activeElement;
+      const focusCard = active && gridEl.contains(active) ? active.closest('[data-ieee]') : null;
+      const focusSel = focusCard && active.dataset.role
+        ? `[data-ieee="${CSS.escape(focusCard.dataset.ieee)}"] [data-role="${active.dataset.role}"]` : null;
+
+      gridEl.innerHTML = ids.map(id => deviceCardHtml(id, devicesData[id])).join('');
+      if (focusSel) gridEl.querySelector(focusSel)?.focus({ preventScroll: true });
+
+      // Arriving from Device Health (devices.html#<address>): open that card.
+      if (firstRender) {
+        firstRender = false;
+        const target = decodeURIComponent(location.hash.slice(1));
+        if (target && devicesData[target]) {
+          expanded.add(target);
+          render();
+          const card = document.getElementById(`dev-${target}`);
+          if (card) {
+            card.scrollIntoView({ block: 'center' });
+            card.classList.add('flash');
+            setTimeout(() => card.classList.remove('flash'), 1600);
+          }
+        }
+      }
+    }
+
+    // ------------------------------------------------------------
+    // Controls
+    // ------------------------------------------------------------
+    gridEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-role="expand"]');
+      if (!btn) return;
+      const ieee = btn.closest('[data-ieee]').dataset.ieee;
+      if (expanded.has(ieee)) expanded.delete(ieee); else expanded.add(ieee);
+      render();
+    });
+
+    gridEl.addEventListener('change', async (e) => {
+      if (e.target.dataset.role !== 'toggle') return;
+      const ieee = e.target.closest('[data-ieee]').dataset.ieee;
+      const on = e.target.checked;
+      errorMsg.textContent = '';
+      cardErrors.delete(ieee);
+      const started = Date.now();
+      pending.set(ieee, { on, at: started });
+      render();
+
+      // If the device hasn't confirmed in time, put the switch back and say so.
+      setTimeout(() => {
+        const p = pending.get(ieee);
+        if (p && p.at === started) {
+          pending.delete(ieee);
+          cardErrors.set(ieee, "Didn't respond — check it's plugged in and the hub is running");
+          render();
+        }
+      }, SWITCH_TIMEOUT_MS);
+
+      try {
+        await set(ref(rtdb, `zigbee/control/desired/${ieee}`), {
+          on,
+          requestedAt: serverTimestamp(),
+          requestedBy: state.userEmail || 'unknown'
+        });
+      } catch (err) {
+        pending.delete(ieee);
+        cardErrors.set(ieee, err.code === 'PERMISSION_DENIED'
+          ? "Not allowed — the database rules need the 'zigbee' section"
+          : "Couldn't send — check your connection");
+        render();
+      }
+    });
+
+    // ------------------------------------------------------------
+    // Live data
+    // ------------------------------------------------------------
+    function startDevicesListener() {
+      if (!rtdb) { errorMsg.textContent = "Realtime Database isn't configured."; return; }
+      onValue(ref(rtdb, 'zigbee/devices'),
+        (snapshot) => {
+          statusDot.classList.remove('offline');
+          statusText.textContent = 'Live — connected';
+          devicesData = snapshot.val() || {};
+          // Forget errors for devices that have since been removed.
+          for (const id of [...cardErrors.keys()]) {
+            if (!devicesData[id]) cardErrors.delete(id);
+          }
+          render();
+        },
+        (err) => {
+          statusDot.classList.add('offline');
+          statusText.textContent = 'Connection error';
+          gridEl.innerHTML = '';
+          errorMsg.textContent = err.code === 'PERMISSION_DENIED'
+            ? "Can't read devices — either your account isn't on the allowlist, or the database rules don't have the 'zigbee' section yet."
+            : `Error loading devices: ${err.message}`;
+        }
+      );
+      // Keep "Updated … ago" current. Uses data already received — no extra reads.
+      setInterval(render, 15000);
+    }
+
+    initAuthGate({ activePage: 'devices.html', onSignedIn: startDevicesListener });
+  </script>
+</body>
+</html>
