@@ -7,6 +7,59 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
+<style>
+  /* Page-only styles (2026-12-08). Kept here so styles.css doesn't need changing. */
+
+  /* "412 / 921 MB (45%)" needs more room than the 56px used for "45%". */
+  .health-metric-value.detail { width: auto; white-space: nowrap; }
+
+  /* Connected devices (Zigbee) button and list on the central hub's card */
+  .health-devices-btn {
+    margin-top: 14px;
+    font-family: 'Inter', sans-serif;
+    font-size: 12.5px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface-raised);
+    color: var(--paper);
+    cursor: pointer;
+  }
+  .health-devices-btn:hover { border-color: var(--accent); }
+  .health-devices-btn[aria-expanded="true"] { border-color: var(--accent-bright); }
+  .health-devices {
+    list-style: none;
+    margin: 10px 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .health-device {
+    display: grid;
+    grid-template-columns: 10px 1fr auto;
+    align-items: center;
+    gap: 4px 10px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    background: var(--surface-raised);
+    font-size: 13px;
+  }
+  .health-device-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--paper-dim);
+  }
+  .health-device-dot.online { background: var(--accent-bright); }
+  .health-device-dot.offline { background: var(--danger-bright); }
+  .health-device-name { overflow-wrap: anywhere; }
+  .health-device-meta {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 11px;
+    color: var(--paper-dim);
+    white-space: nowrap;
+  }
+  .health-devices-empty { font-size: 12.5px; color: var(--paper-dim); margin-top: 10px; }
+</style>
 </head>
 <body>
 
@@ -71,11 +124,23 @@
 
     const STATUS_LABELS = { ok: 'Healthy', warning: 'Warning', critical: 'Critical', offline: 'Offline' };
 
+    // detail(reported) -> optional "used / total (x%)" text. Devices that don't
+    // send the extra fields (e.g. the Hue controller) just show the percentage.
     const METRIC_DISPLAY = [
-      { field: 'ramPercent', label: 'RAM' },
-      { field: 'cpuLoadPercent', label: 'CPU' },
+      { field: 'ramPercent', label: 'RAM',
+        detail: r => (isNum(r.ramUsedMB) && isNum(r.ramTotalMB))
+          ? `${Math.round(r.ramUsedMB)} / ${Math.round(r.ramTotalMB)} MB (${Math.round(r.ramPercent)}%)` : null },
+      { field: 'cpuLoadPercent', label: 'CPU',
+        detail: r => (isNum(r.cpuLoad1) && isNum(r.cpuCores))
+          ? `${Number(r.cpuLoad1).toFixed(1)} / ${Math.round(r.cpuCores)} cores (${Math.round(r.cpuLoadPercent)}%)` : null },
       { field: 'cpuTempC', label: 'Temp', unit: '°C', max: 100 }
     ];
+
+    function isNum(v) { return typeof v === 'number' && isFinite(v); }
+
+    // Device cards whose "Connected devices" list is open — kept across the
+    // periodic re-render so the list doesn't snap shut every 15 seconds.
+    const openDeviceLists = new Set();
 
     function formatDuration(seconds) {
       if (seconds === undefined || seconds === null) return '—';
@@ -92,10 +157,11 @@
       const diffSec = Math.max(0, Math.round((Date.now() - ms) / 1000));
       if (diffSec < 60) return `${diffSec}s ago`;
       if (diffSec < 3600) return `${Math.round(diffSec / 60)}m ago`;
-      return `${Math.round(diffSec / 3600)}h ago`;
+      if (diffSec < 172800) return `${Math.round(diffSec / 3600)}h ago`;
+      return `${Math.round(diffSec / 86400)}d ago`;
     }
 
-    function metricRowHtml(field, label, unit, value) {
+    function metricRowHtml(field, label, unit, value, detailText) {
       if (value === undefined || value === null) return '';
       const thresholds = HEALTH_THRESHOLDS[field];
       let barClass = '';
@@ -104,12 +170,14 @@
         else if (value >= thresholds.warning) barClass = 'warning';
       }
       const pct = Math.max(0, Math.min(100, value));
-      const displayValue = unit ? `${Math.round(value)}${unit}` : `${Math.round(value)}%`;
+      const displayValue = detailText
+        ? escapeHtml(detailText)
+        : (unit ? `${Math.round(value)}${unit}` : `${Math.round(value)}%`);
       return `
         <div class="health-metric-row">
           <span class="health-metric-label">${label}</span>
           <span class="health-bar-track"><span class="health-bar-fill ${barClass}" style="width:${pct}%;"></span></span>
-          <span class="health-metric-value">${displayValue}</span>
+          <span class="health-metric-value${detailText ? ' detail' : ''}">${displayValue}</span>
         </div>`;
     }
 
@@ -141,6 +209,51 @@
         </dl>`;
     }
 
+    // Connected Zigbee devices (central hub only, or any device that sends
+    // /system/{id}/zigbee/devices/{ieee} = {name, online, lqi, lastSeen}).
+    // Each entry carries data-ieee so it can later link to that device's
+    // control/info page.
+    function connectedDevicesHtml(deviceId, entry) {
+      const reported = entry.reported || {};
+      const devices = (entry.zigbee && entry.zigbee.devices) || {};
+      const hasZigbee = entry.zigbee !== undefined || reported.zigbeeDeviceCount !== undefined;
+      if (!hasZigbee) return '';
+
+      const list = Object.entries(devices)
+        .filter(([, d]) => d && typeof d === 'object')
+        .map(([ieee, d]) => ({ ieee, ...d }))
+        .sort((a, b) => String(a.name || a.ieee).localeCompare(String(b.name || b.ieee)));
+      const open = openDeviceLists.has(deviceId);
+
+      let body = '';
+      if (open) {
+        body = list.length === 0
+          ? `<div class="health-devices-empty">No Zigbee devices paired yet.</div>`
+          : `<ul class="health-devices">${list.map(d => {
+              const state = d.online === true ? 'online' : d.online === false ? 'offline' : '';
+              const stateText = d.online === true ? 'Online' : d.online === false ? 'Offline' : 'Unknown';
+              const meta = [
+                stateText,
+                isNum(d.lqi) ? `LQI ${Math.round(d.lqi)}` : null,
+                d.lastSeen ? `seen ${formatAgo(d.lastSeen)}` : null
+              ].filter(Boolean).join(' · ');
+              return `
+                <li class="health-device" data-ieee="${escapeHtml(d.ieee)}">
+                  <span class="health-device-dot ${state}" title="${stateText}"></span>
+                  <span class="health-device-name">${escapeHtml(String(d.name || d.ieee))}</span>
+                  <span class="health-device-meta">${escapeHtml(meta)}</span>
+                </li>`;
+            }).join('')}</ul>`;
+      }
+
+      return `
+        <button class="health-devices-btn" type="button" data-devices-for="${escapeHtml(deviceId)}"
+                aria-expanded="${open}">
+          Connected devices (${list.length}) ${open ? '▴' : '▾'}
+        </button>
+        ${body}`;
+    }
+
     function renderDeviceCard(deviceId, entry) {
       const meta = entry.meta || {};
       const reported = entry.reported || {};
@@ -150,14 +263,14 @@
       const showReason = (status === 'warning' || status === 'critical') && reported.alertReason;
 
       const metricsHtml = METRIC_DISPLAY
-        .map(m => metricRowHtml(m.field, m.label, m.unit, reported[m.field]))
+        .map(m => metricRowHtml(m.field, m.label, m.unit, reported[m.field], m.detail ? m.detail(reported) : null))
         .join('');
 
       const lastSeenStale = reported.lastSeen && (Date.now() - reported.lastSeen > HEALTH_STALE_AFTER_MS);
       const uptimeText = reported.uptimeSeconds !== undefined ? ` · uptime ${formatDuration(reported.uptimeSeconds)}` : '';
 
       return `
-        <div class="health-card ${status}" data-id="${deviceId}">
+        <div class="health-card ${status}" data-id="${escapeHtml(deviceId)}">
           <div class="health-card-top">
             <div>
               <div class="health-name">${name}</div>
@@ -168,11 +281,31 @@
           ${showReason ? `<div class="health-alert ${status}">${escapeHtml(String(reported.alertReason))}</div>` : ''}
           ${metricsHtml ? `<div class="health-metrics">${metricsHtml}</div>` : ''}
           ${infoRowsHtml(reported.info)}
+          ${connectedDevicesHtml(deviceId, entry)}
           <div class="health-footer ${lastSeenStale ? 'stale' : ''}">
             Last reported: ${formatAgo(reported.lastSeen)}${uptimeText}
           </div>
         </div>`;
     }
+
+    let latestData = {};
+    function renderAll() {
+      const ids = Object.keys(latestData);
+      if (ids.length === 0) {
+        gridEl.innerHTML = `<div class="empty">No devices reporting yet — make sure the central hub's health_report service is running.</div>`;
+        return;
+      }
+      gridEl.innerHTML = ids.map(id => renderDeviceCard(id, latestData[id])).join('');
+    }
+
+    // One click handler for every card's "Connected devices" button.
+    gridEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('.health-devices-btn');
+      if (!btn) return;
+      const id = btn.dataset.devicesFor;
+      if (openDeviceLists.has(id)) openDeviceLists.delete(id); else openDeviceLists.add(id);
+      renderAll();
+    });
 
     function startHealthListener() {
       if (!rtdb) return;
@@ -181,31 +314,21 @@
         (snapshot) => {
           statusDot.classList.remove('offline');
           statusText.textContent = 'Live — connected';
-          const data = snapshot.val() || {};
-          const ids = Object.keys(data);
-          if (ids.length === 0) {
-            gridEl.innerHTML = `<div class="empty">No devices reporting yet — make sure the central hub's health_report service is running.</div>`;
-            return;
-          }
-          gridEl.innerHTML = ids.map(id => renderDeviceCard(id, data[id])).join('');
+          latestData = snapshot.val() || {};
+          renderAll();
         },
         (err) => {
           statusDot.classList.add('offline');
           statusText.textContent = 'Connection error';
           gridEl.innerHTML = err.code === 'PERMISSION_DENIED'
             ? `<div class="empty">Your account isn't on the household allowlist yet — ask whoever set this up to add it.</div>`
-            : `<div class="empty">Error loading device health: ${err.message}</div>`;
+            : `<div class="empty">Error loading device health: ${escapeHtml(String(err.message))}</div>`;
         }
       );
-      // Re-render periodically so "last reported Xs ago" and the
-      // offline threshold stay current even with no new data arriving.
-      setInterval(() => {
-        onValue(systemRef, (snapshot) => {
-          const data = snapshot.val() || {};
-          const ids = Object.keys(data);
-          if (ids.length > 0) gridEl.innerHTML = ids.map(id => renderDeviceCard(id, data[id])).join('');
-        }, { onlyOnce: true });
-      }, 15000);
+      // Re-render periodically so "last reported Xs ago" and the offline
+      // threshold stay current even with no new data arriving. Uses the data
+      // already received — no extra Firebase reads.
+      setInterval(renderAll, 15000);
     }
 
     initAuthGate({ activePage: 'health.html', onSignedIn: startHealthListener });
