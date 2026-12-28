@@ -71,6 +71,9 @@
       createRenderGuard, rebuildKeepingFocus
     } from "./light-cards.js";
     import {
+      deviceCardHtml, deviceName, wireDeviceCards, forgetRemovedDevices
+    } from "./device-cards.js";
+    import {
       doc, collection, onSnapshot, setDoc, updateDoc, increment
     } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
     import {
@@ -124,9 +127,10 @@
     // State
     // ============================================================
     let homeDocRef = null;       // Firestore doc for THIS signed-in user only
-    let boxesData = {};          // { "0": { module, targetType, targetId } | undefined, ... "7": ... }
+    let boxesData = {};          // { "0": { module, + targetType/targetId (lights), theme/itemId (stock) or ieee (device) } | undefined, ... "7": ... }
     let lightsData = {};         // mirrors /lights (read here to show names/state; writes reuse app-shared)
     let groupsData = {};         // mirrors /groups
+    let devicesData = null;      // mirrors /zigbee/devices; null until loaded (see startDevicesListener)
     let stockItemsData = {};     // mirrors the "items" Firestore collection (Stock List page)
     let componentsItemsData = {}; // mirrors the "components" Firestore collection (Components page)
     let openBoxMenu = null;      // { index, type: 'add' | 'settings' } - at most one box menu open at a time
@@ -134,6 +138,7 @@
     let homeListenerStarted = false;
     let lightsListenerStarted = false;
     let groupsListenerStarted = false;
+    let devicesListenerStarted = false;
     let stockListenerStarted = false;
     let componentsListenerStarted = false;
 
@@ -146,6 +151,7 @@
         (snapshot) => {
           const data = snapshot.exists() ? snapshot.data() : {};
           boxesData = data.boxes || {};
+          if (Object.values(boxesData).some(box => box?.module === 'device')) startDevicesListener();
           themeSelect.value = data.settings?.theme || 'standard';
           requestRender();
         },
@@ -174,6 +180,27 @@
         groupsData = snapshot.val() || {};
         requestRender();
       });
+    }
+
+    // Only started once this layout has a device box, so Home pages without
+    // one download nothing extra.
+    function startDevicesListener() {
+      if (devicesListenerStarted || !rtdb) return;
+      devicesListenerStarted = true;
+      onValue(ref(rtdb, 'zigbee/devices'),
+        (snapshot) => {
+          devicesData = snapshot.val() || {};
+          forgetRemovedDevices(devicesData);
+          requestRender();
+        },
+        (err) => {
+          errorMsg.textContent = err.code === 'PERMISSION_DENIED'
+            ? "Your account isn't on the household allowlist yet — ask whoever set this up to add it."
+            : `Error loading devices: ${err.message}`;
+        }
+      );
+      // Keep "Updated … ago" current. Uses data already received - no extra reads.
+      setInterval(requestRender, 15000);
     }
 
     // These two mirror the Stock List and Components pages' own
@@ -228,6 +255,12 @@
     const requestRender = createRenderGuard(renderHome);
     wireLightCards(homeGrid, actions);
 
+    // Device boxes likewise use the Devices page's cards (device-cards.js).
+    wireDeviceCards(homeGrid, {
+      render: () => requestRender(),
+      onError: (message) => { errorMsg.textContent = message; }
+    });
+
     // Adjusts a Stock-module box's item by delta (-5, -1, +1, or +5),
     // clamped at zero the same way the Stock List/Components pages'
     // own -1 button already refuses to go below zero. Writes to the
@@ -266,16 +299,35 @@
     // ============================================================
     // Rendering
     // ============================================================
+    // Each box sits in its own slot and is rebuilt only when its content
+    // has changed, and never while one of its dropdowns is in use. A
+    // phone closes an open dropdown the moment its <select> is replaced,
+    // and light status updates arrive every few seconds.
+    let slotHtml = [];         // what each slot currently shows
+    let renderHeld = false;    // a box is waiting for its dropdown to close
+
     function renderHome() {
-      let html = '';
-      for (let i = 0; i < BOX_COUNT; i++) {
-        html += boxHtml(String(i));
+      if (slotHtml.length === 0) {
+        homeGrid.innerHTML = '<div class="home-slot"></div>'.repeat(BOX_COUNT);
       }
-      rebuildKeepingFocus(homeGrid, html);
-      if (openBoxMenu?.type === 'add') {
-        document.querySelector(`.home-box[data-index="${openBoxMenu.index}"] .add-module-select`)?.focus();
+      renderHeld = false;
+      const active = document.activeElement;
+      for (let i = 0; i < BOX_COUNT; i++) {
+        const html = boxHtml(String(i));
+        if (html === slotHtml[i]) continue;
+        const slot = homeGrid.children[i];
+        if (active?.tagName === 'SELECT' && slot.contains(active)) { renderHeld = true; continue; }
+        slotHtml[i] = html;
+        rebuildKeepingFocus(slot, html);
       }
     }
+
+    // Finished with a dropdown: catch up on anything that was held. The
+    // short delay lets a tap that closed it land on its button first.
+    homeGrid.addEventListener('focusout', (e) => {
+      if (e.target.tagName !== 'SELECT') return;
+      setTimeout(() => { if (renderHeld) requestRender(); }, 300);
+    });
 
     function boxHtml(index) {
       const box = boxesData[index];
@@ -288,6 +340,7 @@
         if (!box.theme || !box.itemId) return unconfiguredStockBoxHtml(index, box);
         return configuredStockBoxHtml(index, box);
       }
+      if (box.module === 'device') return deviceBoxHtml(index, box);
       return emptyBoxHtml(index); // unknown/future module type - fall back safely
     }
 
@@ -300,6 +353,7 @@
             <select class="add-module-select">
               <option value="lights">Lights</option>
               <option value="stock">Stock</option>
+              <option value="device">Device</option>
             </select>
             <div class="group-edit-row">
               <button type="button" class="add-module-confirm">Add</button>
@@ -386,6 +440,60 @@
             <select class="box-target-select" data-target-type="group">
               <option value="">— none —</option>
               ${groupOptions}
+            </select>
+          </div>
+          <div class="group-edit-row">
+            <button type="button" class="remove-module-btn">Remove module</button>
+          </div>
+        </div>
+      `;
+    }
+
+    function deviceBoxHtml(index, box) {
+      const settingsOpen = openBoxMenu && openBoxMenu.index === index && openBoxMenu.type === 'settings';
+      const gear = `<button type="button" class="home-box-gear" data-index="${index}" aria-label="Box settings">⚙</button>`;
+      const settings = settingsOpen ? deviceSettingsMenuHtml(box) : '';
+      const device = box.ieee ? devicesData?.[box.ieee] : null;
+
+      if (!device?.meta) {
+        const hint = !box.ieee ? 'Not set up yet — tap the gear to choose a device.'
+          : !devicesData ? 'Loading…'
+          : 'That device is no longer on the hub — tap the gear to reassign this box.';
+        return `
+          <div class="light-card home-box" data-index="${index}">
+            <div class="light-card-top">
+              <div class="light-name">Device module</div>
+              ${gear}
+            </div>
+            <div class="home-box-hint">${hint}</div>
+            ${settings}
+          </div>
+        `;
+      }
+
+      return deviceCardHtml(box.ieee, device, {
+        key: `box${index}:device:${box.ieee}`,
+        className: 'home-box',
+        attrs: `data-index="${index}"`,
+        headerExtra: gear,
+        footer: settings
+      });
+    }
+
+    function deviceSettingsMenuHtml(box) {
+      const devices = devicesData || {};
+      const options = Object.keys(devices)
+        .filter(id => devices[id]?.meta)
+        .sort((a, b) => deviceName(a, devices[a]).localeCompare(deviceName(b, devices[b])))
+        .map(id => `<option value="${escapeHtml(id)}" ${box.ieee === id ? 'selected' : ''}>${escapeHtml(deviceName(id, devices[id]))}</option>`)
+        .join('');
+      return `
+        <div class="home-box-settings">
+          <div class="control-row">
+            <span class="control-label">Device</span>
+            <select class="box-device-select">
+              <option value="">— none —</option>
+              ${options}
             </select>
           </div>
           <div class="group-edit-row">
@@ -491,10 +599,15 @@
     // Events
     // ============================================================
     homeGrid.addEventListener('click', async (e) => {
+      // Phones can leave focus on a dropdown after it closes; a tap
+      // anywhere else means it's finished with.
+      if (!e.target.closest('select') && document.activeElement?.tagName === 'SELECT') document.activeElement.blur();
+
       const addBtn = e.target.closest('.home-box-add');
       if (addBtn) {
         openBoxMenu = { index: addBtn.dataset.index, type: 'add' };
         renderHome();
+        homeGrid.querySelector(`.home-box[data-index="${openBoxMenu.index}"] .add-module-select`)?.focus();
         return;
       }
 
@@ -541,7 +654,7 @@
       if (removeBtn) {
         const box = e.target.closest('.home-box');
         const index = box.dataset.index;
-        if (confirm('Remove this box\'s module? The light or group itself is not affected.')) {
+        if (confirm('Remove this box\'s module? The light, group, item or device itself is not affected.')) {
           try {
             await updateDoc(homeDocRef, { [`boxes.${index}`]: null });
             openBoxMenu = null;
@@ -557,6 +670,9 @@
       const box = e.target.closest('.home-box');
       if (!box) return;
       const index = box.dataset.index;
+
+      // A choice was made, so let this box update again.
+      if (e.target.closest('.home-box-settings')) e.target.blur();
 
       if (e.target.classList.contains('box-target-select')) {
         const targetType = e.target.value ? e.target.dataset.targetType : null;
@@ -581,6 +697,15 @@
             [`boxes.${index}.theme`]: theme,
             [`boxes.${index}.itemId`]: null
           });
+        } catch (err) {
+          errorMsg.textContent = 'Could not save that selection — check your connection and try again.';
+        }
+        return;
+      }
+
+      if (e.target.classList.contains('box-device-select')) {
+        try {
+          await updateDoc(homeDocRef, { [`boxes.${index}.ieee`]: e.target.value || null });
         } catch (err) {
           errorMsg.textContent = 'Could not save that selection — check your connection and try again.';
         }

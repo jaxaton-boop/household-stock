@@ -1377,9 +1377,11 @@ input[type="range"].lc-range:focus-visible::-moz-range-thumb { box-shadow: 0 0 0
 @media (max-width: 560px) {
   .home-grid { grid-template-columns: 1fr; }
 }
+/* Wrapper that lets one box be rebuilt without touching the others. */
+.home-slot { display: contents; }
 /* While a light card's dropdown or a box's settings are open, don't
    stretch the box beside it to match. */
-.home-grid:has(.lc-panel:not(.hidden), .home-box-settings) { align-items: start; }
+.home-grid:has(.lc-panel:not(.hidden), .dev-panel, .home-box-settings) { align-items: start; }
 
 .home-box {
   min-height: 168px;
@@ -1515,3 +1517,74 @@ select.add-module-select { background: var(--surface-raised); border: 1px solid 
   .lc-swatch.lc-swatch-fire,
   .group-card-animated.group-card-anim-fireplace::after { animation: none; }
 }
+
+/* ---------- Zigbee device cards (device-cards.js) ----------
+   Used by the Devices page and the Home page. Cards reuse .light-card
+   and .switch from above. */
+.device-card.offline::before { background: var(--paper-dim); }
+.device-card.offline .light-name { color: var(--paper-dim); }
+.device-card.flash { outline: 2px solid var(--accent-bright); outline-offset: 2px; }
+
+.dev-title { min-width: 0; }
+.dev-sub {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 11px;
+  color: var(--paper-dim);
+  margin-top: 3px;
+}
+.dev-sub.error { color: var(--danger-bright); }
+
+.dev-controls { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.dev-expand {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--paper-dim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+.dev-expand:hover { color: var(--paper); border-color: var(--paper-dim); }
+.dev-expand:focus-visible { outline: 2px solid var(--accent-bright); outline-offset: 1px; }
+.dev-expand svg { transition: transform 0.15s ease; }
+.dev-expand[aria-expanded="true"] svg { transform: rotate(180deg); }
+
+.switch input:disabled + .slider-track { opacity: 0.4; cursor: not-allowed; }
+.switch input:focus-visible + .slider-track { outline: 2px solid var(--accent-bright); outline-offset: 2px; }
+
+.dev-panel {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.dev-section-label {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--accent-bright);
+  margin: 14px 0 8px;
+}
+.dev-section-label:first-child { margin-top: 0; }
+.dev-info {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 130px 1fr;
+  gap: 6px 10px;
+}
+.dev-info dt {
+  font-size: 12.5px;
+  color: var(--paper-dim);
+}
+.dev-info dd {
+  margin: 0;
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 12.5px;
+  color: var(--paper);
+  overflow-wrap: anywhere;
+}
+.dev-note { font-size: 12px; color: var(--paper-dim); margin-top: 8px; }
