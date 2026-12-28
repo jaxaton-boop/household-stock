@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Home — Household Stock</title>
+<title>Home — Main Home Hub</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
@@ -12,9 +12,9 @@
 
   <!-- Sign-in screen -->
   <div class="auth-card" id="authCard">
-    <div class="eyebrow" style="text-align:left;margin-bottom:14px;">Household · Live list</div>
-    <h2 id="authTitle">Sign in to view the list</h2>
-    <p id="authSub">Enter the email and password you were given. Only invited household accounts can access this list.</p>
+    <div class="eyebrow" style="text-align:left;margin-bottom:14px;">Main Home Hub</div>
+    <h2 id="authTitle">Sign in to Main Home Hub</h2>
+    <p id="authSub">Enter the email and password you were given. Only invited household accounts can access this site.</p>
     <input id="authEmail" type="email" placeholder="you@example.com" autocomplete="username">
     <input id="authPassword" type="password" placeholder="Password" autocomplete="current-password">
     <button id="authBtn" type="button">Sign in</button>
@@ -29,7 +29,7 @@
     </button>
     <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
     <nav class="sidebar" id="sidebar">
-      <div class="sidebar-brand">Household</div>
+      <div class="sidebar-brand">Main Home Hub</div>
       <div id="sidebarNav"></div>
     </nav>
 
@@ -37,7 +37,7 @@
       <div class="wrap">
         <header>
           <div>
-            <div class="eyebrow">Household · Live list</div>
+            <div class="eyebrow">Main Home Hub</div>
             <h1>Home</h1>
             <p class="sub" id="signedInAs"></p>
           </div>
@@ -64,14 +64,17 @@
 
   <script type="module">
     import {
-      db, auth, rtdb, escapeHtml, initAuthGate, logChange, COMPONENTS_DATABASE_NAME,
-      writeLightDesired, rgbToHex, hexToRgb, pickTextColors, THEMES
+      db, auth, rtdb, escapeHtml, initAuthGate, logChange, COMPONENTS_DATABASE_NAME, THEMES
     } from "./app-shared.js";
+    import {
+      lightCardHtml, groupCardHtml, wireLightCards, createLightActions,
+      createRenderGuard, rebuildKeepingFocus
+    } from "./light-cards.js";
     import {
       doc, collection, onSnapshot, setDoc, updateDoc, increment
     } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
     import {
-      ref, onValue, update, serverTimestamp
+      ref, onValue
     } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
 
     const BOX_COUNT = 8;
@@ -106,7 +109,7 @@
 
     // ============================================================
     // Toast (same short-confirmation pattern as the Lights page's
-    // Groups tab, for group-bound boxes - see writeGroupDesired below)
+    // Groups tab, for group-bound boxes)
     // ============================================================
     const toastEl = document.getElementById('homeToast');
     let toastTimeout = null;
@@ -127,8 +130,6 @@
     let stockItemsData = {};     // mirrors the "items" Firestore collection (Stock List page)
     let componentsItemsData = {}; // mirrors the "components" Firestore collection (Components page)
     let openBoxMenu = null;      // { index, type: 'add' | 'settings' } - at most one box menu open at a time
-    let pendingGroupApplications = new Map(); // groupId -> { target, memberIds, startedAt } - see Lights page for the same pattern
-    const GROUP_APPLY_GIVE_UP_MS = 20000;
 
     let homeListenerStarted = false;
     let lightsListenerStarted = false;
@@ -146,7 +147,7 @@
           const data = snapshot.exists() ? snapshot.data() : {};
           boxesData = data.boxes || {};
           themeSelect.value = data.settings?.theme || 'standard';
-          renderHome();
+          requestRender();
         },
         (err) => {
           errorMsg.textContent = err.code === 'permission-denied'
@@ -161,8 +162,8 @@
       lightsListenerStarted = true;
       onValue(ref(rtdb, 'lights'), (snapshot) => {
         lightsData = snapshot.val() || {};
-        renderHome();
-        checkPendingGroupApplications();
+        requestRender();
+        actions.checkPendingGroupApplications();
       });
     }
 
@@ -171,7 +172,7 @@
       groupsListenerStarted = true;
       onValue(ref(rtdb, 'groups'), (snapshot) => {
         groupsData = snapshot.val() || {};
-        renderHome();
+        requestRender();
       });
     }
 
@@ -187,7 +188,7 @@
         (snapshot) => {
           stockItemsData = {};
           snapshot.forEach(d => { stockItemsData[d.id] = { id: d.id, ...d.data() }; });
-          renderHome();
+          requestRender();
         },
         (err) => {
           errorMsg.textContent = err.code === 'permission-denied'
@@ -204,7 +205,7 @@
         (snapshot) => {
           componentsItemsData = {};
           snapshot.forEach(d => { componentsItemsData[d.id] = { id: d.id, ...d.data() }; });
-          renderHome();
+          requestRender();
         },
         (err) => {
           errorMsg.textContent = err.code === 'permission-denied'
@@ -215,74 +216,17 @@
     }
 
     // ============================================================
-    // Writing a box's own light/group target(s) - group changes reuse
-    // the exact same fan-out + "applied" confirmation pattern as the
-    // Lights page's Groups tab; light changes reuse writeLightDesired
-    // directly from app-shared.js. Nothing here talks to the ESP32 or
-    // Hue Bridge - it's all mediated through the same /lights and
-    // /groups nodes the Lights page already uses.
+    // Light and group boxes use the Lights page's own cards, straight
+    // from light-cards.js, so they always look and behave the same.
     // ============================================================
-    function writeBoxTarget(hueId, patch) {
-      errorMsg.textContent = '';
-      writeLightDesired(hueId, patch).catch(() => {
-        errorMsg.textContent = 'Could not save that change — check your connection and try again.';
-      });
-    }
-
-    function writeGroupDesired(groupId, patch) {
-      errorMsg.textContent = '';
-      const currentDesired = groupsData[groupId]?.desired || {};
-      const target = { ...currentDesired, ...patch };
-
-      update(ref(rtdb, `groups/${groupId}/desired`), {
-        ...patch,
-        updatedBy: auth?.currentUser?.email || 'unknown',
-        updatedAt: serverTimestamp()
-      }).catch(() => {
-        errorMsg.textContent = 'Could not save that change — check your connection and try again.';
-      });
-
-      const memberIds = Object.keys(groupsData[groupId]?.lightIds || {});
-      memberIds.forEach(lightId => writeBoxTarget(lightId, patch));
-
-      if (memberIds.length > 0) {
-        pendingGroupApplications.set(groupId, { target, memberIds, startedAt: Date.now() });
-      }
-    }
-
-    function checkPendingGroupApplications() {
-      const now = Date.now();
-      for (const [groupId, pending] of pendingGroupApplications.entries()) {
-        if (now - pending.startedAt > GROUP_APPLY_GIVE_UP_MS) {
-          pendingGroupApplications.delete(groupId);
-          continue;
-        }
-        const { target, memberIds } = pending;
-        let allResolved = true;
-        let matchedCount = 0;
-        let errorCount = 0;
-        for (const lightId of memberIds) {
-          const reported = lightsData[lightId]?.reported;
-          if (!reported || reported.appliedAt === undefined) { allResolved = false; continue; }
-          if (reported.commError) { errorCount++; continue; }
-          const matches = reported.on === (target.on ?? false)
-            && reported.brightness === (target.brightness ?? 100)
-            && reported.r === (target.r ?? 255)
-            && reported.g === (target.g ?? 255)
-            && reported.b === (target.b ?? 255);
-          if (matches) matchedCount++;
-          else allResolved = false;
-        }
-        if (!allResolved) continue;
-        pendingGroupApplications.delete(groupId);
-        const groupName = groupsData[groupId]?.name || 'Group';
-        const total = memberIds.length;
-        const message = errorCount === 0
-          ? `${groupName}: applied to all ${matchedCount} light${matchedCount === 1 ? '' : 's'}`
-          : `${groupName}: applied to ${matchedCount} of ${total} light${total === 1 ? '' : 's'} (${errorCount} unreachable)`;
-        showToast(message);
-      }
-    }
+    const actions = createLightActions({
+      getLights: () => lightsData,
+      getGroups: () => groupsData,
+      onError: (message) => { errorMsg.textContent = message; },
+      onToast: showToast
+    });
+    const requestRender = createRenderGuard(renderHome);
+    wireLightCards(homeGrid, actions);
 
     // Adjusts a Stock-module box's item by delta (-5, -1, +1, or +5),
     // clamped at zero the same way the Stock List/Components pages'
@@ -327,7 +271,7 @@
       for (let i = 0; i < BOX_COUNT; i++) {
         html += boxHtml(String(i));
       }
-      homeGrid.innerHTML = html;
+      rebuildKeepingFocus(homeGrid, html);
       if (openBoxMenu?.type === 'add') {
         document.querySelector(`.home-box[data-index="${openBoxMenu.index}"] .add-module-select`)?.focus();
       }
@@ -400,65 +344,14 @@
         `;
       }
 
-      const name = box.targetType === 'light'
-        ? (source.meta?.name || `Light ${box.targetId}`)
-        : (source.name || 'Unnamed group');
-      const desired = source.desired || {};
-      const on = desired.on ?? false;
-      const brightness = desired.brightness ?? 100;
-      const r = desired.r ?? 255, g = desired.g ?? 255, b = desired.b ?? 255;
-      const hex = rgbToHex(r, g, b);
-
-      let metaText;
-      if (box.targetType === 'group') {
-        const memberCount = Object.keys(source.lightIds || {}).length;
-        metaText = memberCount === 0 ? 'No lights assigned' : `${memberCount} light${memberCount === 1 ? '' : 's'}`;
-      } else {
-        const reported = source.reported || {};
-        if (!reported || reported.appliedAt === undefined) metaText = 'Waiting for device…';
-        else if (reported.commError) metaText = "Bridge can't reach this light";
-        else {
-          const matches = reported.on === on && reported.brightness === brightness
-            && reported.r === r && reported.g === g && reported.b === b;
-          metaText = matches ? 'Applied' : 'Applying…';
-        }
-      }
-
-      let cardStyle = '';
-      let colorClass = '';
-      if (on) {
-        const { paper, paperDim } = pickTextColors(r, g, b);
-        cardStyle = ` style="background-color: ${hex}; --paper: ${paper}; --paper-dim: ${paperDim};"`;
-        colorClass = ' home-box-colored';
-      }
-
-      return `
-        <div class="light-card home-box${colorClass}" data-index="${index}"${cardStyle}>
-          <div class="light-card-top">
-            <div class="light-name">${escapeHtml(name)}</div>
-            <div class="home-box-top-controls">
-              <label class="switch">
-                <input type="checkbox" class="box-toggle" ${on ? 'checked' : ''} aria-label="Turn ${escapeHtml(name)} on or off">
-                <span class="slider-track"></span>
-              </label>
-              <button type="button" class="home-box-gear" data-index="${index}" aria-label="Box settings">⚙</button>
-            </div>
-          </div>
-          <div class="light-controls ${on ? '' : 'dimmed'}">
-            <div class="control-row">
-              <span class="control-label">Colour</span>
-              <input type="color" class="box-color" value="${hex}" aria-label="Colour for ${escapeHtml(name)}">
-            </div>
-            <div class="control-row">
-              <span class="control-label">Brightness</span>
-              <input type="range" class="box-brightness" min="1" max="100" value="${brightness}" aria-label="Brightness for ${escapeHtml(name)}">
-              <span class="brightness-value">${brightness}%</span>
-            </div>
-          </div>
-          <div class="group-meta">${escapeHtml(metaText)}</div>
-          ${settingsOpen ? lightsSettingsMenuHtml(index, box) : ''}
-        </div>
-      `;
+      const cardHtml = box.targetType === 'group' ? groupCardHtml : lightCardHtml;
+      return cardHtml(box.targetId, source, {
+        key: `box${index}:${box.targetType}:${box.targetId}`,
+        className: 'home-box',
+        attrs: `data-index="${index}"`,
+        headerExtra: `<button type="button" class="home-box-gear" data-index="${index}" aria-label="Box settings">⚙</button>`,
+        footer: settingsOpen ? lightsSettingsMenuHtml(index, box) : ''
+      });
     }
 
     function lightsSettingsMenuHtml(index, box) {
@@ -542,6 +435,8 @@
             <div class="light-name">${escapeHtml(item.name)}</div>
             <button type="button" class="home-box-gear" data-index="${index}" aria-label="Box settings">⚙</button>
           </div>
+          ${box.theme === 'components' && item.partNumber ? `<div class="item-meta">Part #: ${escapeHtml(item.partNumber)}</div>` : ''}
+          ${box.theme === 'components' && item.notes ? `<div class="item-meta">${escapeHtml(item.notes)}</div>` : ''}
           <div class="stock-count-display">${count}</div>
           <div class="stepper stock-stepper">
             <button type="button" class="stock-adj-btn" data-delta="-5">−5</button>
@@ -701,27 +596,6 @@
         }
         return;
       }
-
-      const current = boxesData[index];
-      if (!current || !current.targetType || !current.targetId) return;
-      const dispatch = current.targetType === 'group' ? writeGroupDesired : writeBoxTarget;
-
-      if (e.target.classList.contains('box-toggle')) {
-        dispatch(current.targetId, { on: e.target.checked });
-      } else if (e.target.classList.contains('box-color')) {
-        const { r, g, b } = hexToRgb(e.target.value);
-        dispatch(current.targetId, { r, g, b });
-      } else if (e.target.classList.contains('box-brightness')) {
-        dispatch(current.targetId, { brightness: Number(e.target.value) });
-      }
-    });
-
-    // Live-update the "%" label while dragging, without writing on every pixel.
-    homeGrid.addEventListener('input', (e) => {
-      if (!e.target.classList.contains('box-brightness')) return;
-      const box = e.target.closest('.home-box');
-      const label = box?.querySelector('.brightness-value');
-      if (label) label.textContent = `${e.target.value}%`;
     });
 
     // ============================================================

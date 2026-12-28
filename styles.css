@@ -1018,7 +1018,7 @@ input[type="range"].light-brightness::-moz-range-thumb {
    background colour rather than as this site's usual card signature. */
 .group-card-colored::before { display: none; }
 
-/* Readable text on a colour-shaded group card. lights.html sets
+/* Readable text on a colour-shaded group card. light-cards.js sets
    --tint-paper/--tint-paper-dim on the card; they're applied only to the
    parts that sit directly on the coloured background, so the dropdown
    panel and "Assign lights" menu (which have their own solid
@@ -1377,6 +1377,9 @@ input[type="range"].lc-range:focus-visible::-moz-range-thumb { box-shadow: 0 0 0
 @media (max-width: 560px) {
   .home-grid { grid-template-columns: 1fr; }
 }
+/* While a light card's dropdown or a box's settings are open, don't
+   stretch the box beside it to match. */
+.home-grid:has(.lc-panel:not(.hidden), .home-box-settings) { align-items: start; }
 
 .home-box {
   min-height: 168px;
@@ -1453,7 +1456,14 @@ input[type="range"].lc-range:focus-visible::-moz-range-thumb { box-shadow: 0 0 0
   font-size: 13px;
 }
 
-.home-box-colored::before { display: none; }
+/* On a colour-shaded group box the settings need their own solid
+   background, like the dropdown panel, so the text stays readable. */
+.group-card-colored > .home-box-settings {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+}
 
 /* Stock module: a large centered count fills the middle of the box;
    the -5/-1/+1/+5 row (reusing the site's existing .stepper pill, the
